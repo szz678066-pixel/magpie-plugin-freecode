@@ -1,0 +1,288 @@
+      let attemptMeta
+      if (candidateV2) {
+        attemptMeta = { id: randomUUID(), protocol: 2, created_at_ms: Math.trunc(Date.now()) }
+      }
+      if (serverSupportsRequestGzip && parsedBody) {
+        const payloadObj = attemptMeta ? { ...parsedBody, freecode_attempt: attemptMeta } : parsedBody
+        const raw = Buffer.from(JSON.stringify(payloadObj), "utf8")
+        if (raw.byteLength >= MODEL_POST_GZIP_THRESHOLD_BYTES) {
+          const gz = gzipSync(raw, { level: 1 })
+          if (gz.byteLength < raw.byteLength) compressedBytes = new Uint8Array(gz)
+        }
+      }
+      const strictPreHeaderProbe = Boolean(candidateV2 && compressedBytes)
+      if (strictPreHeaderProbe) {
+        outBody = compressedBytes
+        headers.set("content-encoding", "gzip")
+        headers.set("x-freecode-resume-id", attemptMeta.id)
+        headers.set("x-freecode-resume-protocol", "2")
+        headers.set("x-freecode-resume-created-at", String(attemptMeta.created_at_ms))
+      } else {
+        headers.delete("x-freecode-resume-id")
+        headers.delete("x-freecode-resume-protocol")
+        headers.delete("x-freecode-resume-created-at")
+      }
+    }
+
+    headers.delete("content-length")
+    const request = new Request(url, {
+      method,
+      headers,
+      ...(hasBody && outBody !== undefined ? { body: outBody } : {}),
+      signal,
+    })
+
+    let response
+    try {
+      response = await fetch(request)
+    } catch (err) {
+      if (isAbort(err, signal)) throw err
+      return errorResponse(503, "无法连接 Freecode API：" + (err?.message ?? String(err)))
+    }
+
+    // Capability negotiation from upstream response headers (official runtime.mjs rule).
+    if (!response.redirected) {
+      const resumeProtocol = response.headers.get("x-freecode-resume-protocol")
+      const requestEncoding = response.headers.get("x-freecode-request-encoding")
+      if (resumeProtocol === "2") {
+        serverSupportsResumeV2 = true
+        serverSupportsRequestGzip = true
+      } else if (requestEncoding && requestEncoding.split(",").some((v) => v.trim().toLowerCase() === "gzip")) {
+        serverSupportsRequestGzip = true
+      }
+    }
+
+    if ((response.headers.get("content-type") || "").includes(INFERENCE_PROGRESS_TYPE)) {
+      try {
+        return await readInferenceProgress(response)
+      } catch (err) {
+        return errorResponse(502, "Freecode 推理进度流解析失败：" + (err?.message ?? String(err)))
+      }
+    }
+    return response
+  }
+
+  let response = await sendOnce()
+  // Official recovery: on device_verification_required, re-register the device via
+  // get-session (with machine identity) and retry the inference once.
+  if (response.status === 403) {
+    const errText = await response.clone().text().catch(() => "")
+    if (errText.includes("verify this device") || errText.includes("device_verification_required")) {
+      const reg = await registerDeviceSession(current, signal)
+      if (reg.ok) response = await sendOnce()
+    }
+  }
+  return response
+}
+
+// ---------------------------------------------------------------------------
+// Plugin
+// ---------------------------------------------------------------------------
+
+export const FreecodeAuthPlugin = async (input, options) => ({
+  config: async (cfg) => {
+    const models = configModels(DEFAULT_MODELS)
+    cfg.provider ??= {}
+    cfg.provider[PROVIDER] ??= {
+      name: "Freecode",
+      npm: "@ai-sdk/anthropic",
+      api: DIRECT_BASE,
+      models,
+    }
+  },
+
+  auth: {
+    provider: PROVIDER,
+    methods: [
+      {
+        type: "oauth",
+        label: "浏览器登录（设备码，无需安装 Freecode）",
+        async authorize(inputs, opts) {
+          const jwk = await generateDpopKey()
+          let flow
+          try {
+            flow = await startDeviceCode(opts?.signal)
+          } catch (err) {
+            if (err?.name === "AbortError") return { type: "failed", error: "登录已取消" }
+            return { type: "failed", error: err?.message ?? String(err) }
+          }
+          const deadline = Date.now() + flow.expiresInSeconds * 1000
+          return {
+            url: flow.verificationUriComplete,
+            instructions: flow.opened
+              ? "在已打开的独立 Chrome 窗口中确认设备码：" + flow.userCode
+              : "自动打开浏览器失败（" + (flow.openErr ?? "") + "）。请手动打开 " + flow.verificationUriComplete + " 确认设备码：" + flow.userCode,
+            method: "auto",
+            opened: flow.opened,
+            async callback(_code, opts) {
+              const signal = opts?.signal
+              while (Date.now() < deadline) {
+                if (signal?.aborted) return { type: "failed", error: "登录已取消" }
+                await new Promise((r) => setTimeout(r, flow.intervalSeconds * 1000))
+                if (signal?.aborted) return { type: "failed", error: "登录已取消" }
+                let res
+                try {
+                  res = await pollDeviceToken(flow.deviceCode, jwk, signal)
+                } catch (err) {
+                  if (err?.name === "AbortError") return { type: "failed", error: "登录已取消" }
+                  continue
+                }
+                const body = res.body
+                if (res.ok && body.access_token) {
+                  const conv = newConversation()
+                  const claims = jwtPayload(body.access_token)
+                  const installationId = newInstallationId()
+                  // Official clients register the device session via get-session right after sign-in.
+                  const reg = await registerDeviceSession({
+                    access: body.access_token,
+                    dpopJwk: jwk,
+                    installationId,
+                  })
+                  return {
+                    type: "success",
+                    refresh: body.refresh_token,
+                    access: body.access_token,
+                    expires: Date.now() + (Number(body.expires_in) || 3600) * 1000,
+                    accountId: claims.sub || undefined,
+                    dpopJwk: jwk,
+                    installationId,
+                    conversationId: conv.id,
+                    conversationCreatedAt: conv.createdAt,
+                    source: "freecode-device-code",
+                    ...(reg.user?.email ? { metadata: { email: reg.user.email, name: reg.user.name } } : {}),
+                  }
+                }
+                if (body?.error === "slow_down") {
+                  // RFC 8628：收到 slow_down 后轮询间隔 +5s，避免被服务器踢出
+                  flow.intervalSeconds += 5
+                  continue
+                }
+                if (body?.error && body.error !== "authorization_pending") {
+                  return { type: "failed", error: "设备码登录失败：" + String(body.error) }
+                }
+              }
+              return { type: "failed", error: "设备码已过期，请重新登录" }
+            },
+          }
+        },
+      },
+    ],
+
+    async refresh(auth) {
+      if (auth?.type !== "oauth" || !auth.refresh || !auth.dpopJwk) return
+      try {
+        const t = await refreshAccessToken(auth.refresh, auth.dpopJwk)
+        return {
+          access: t.access_token,
+          refresh: t.refresh_token || auth.refresh,
+          expires: Date.now() + (Number(t.expires_in) || 3600) * 1000,
+        }
+      } catch (err) {
+        if (err?.invalidGrant) {
+          throw Object.assign(new Error("Freecode 登录已失效，请重新登录"), { signIn: "expired" })
+        }
+        throw err
+      }
+    },
+
+    async usage(getAuth, provider) {
+      let auth
+      try {
+        auth = await getAuth()
+      } catch {
+        auth = undefined
+      }
+      try {
+        if (ensureDirectAuth(auth)) {
+          let out = await readAccountUsage(auth)
+          // 401 时交还宿主：宿主 renewAt/underRenewLock 会在下轮请求前刷新并落盘；
+          // 这里不再旁路 refreshAccessToken（避免 refresh_token 轮换造成存储失效）
+          return stripInternal(out)
+        }
+          return undefined
+      } catch (err) {
+        return { error: "Freecode 用量查询失败：" + (err?.message ?? String(err)), windows: [] }
+      }
+    },
+
+    loader: async (getAuth) => {
+      let auth
+      try {
+        auth = await getAuth()
+      } catch {
+        auth = undefined
+      }
+
+      if (ensureDirectAuth(auth)) {
+        return {
+          baseURL: DIRECT_BASE,
+          async fetch(requestInput, init) {
+            return directFetch(requestInput, init, getAuth, auth)
+          },
+        }
+      }
+      // 未登录或 relay 账号：退回直连地址（直连账号以外不再走本机桌面端 relay）
+      return {
+        baseURL: DIRECT_BASE,
+        async fetch(requestInput, init) {
+          return directFetch(requestInput, init, getAuth, auth)
+        },
+      }
+    },
+  },
+
+  provider: {
+    id: PROVIDER,
+    async models(provider, { auth } = {}) {
+      const models = ensureDirectAuth(auth)
+        ? (await fetchFundedModels(auth)) ?? DEFAULT_MODELS
+        : DEFAULT_MODELS
+      const base = Object.values(provider?.models ?? {})[0] ?? {}
+      const apiBase = { ...(base.api ?? {}), url: DIRECT_BASE, npm: "@ai-sdk/anthropic" }
+      const out = {}
+      for (const [id, m] of Object.entries(models)) {
+        const pub = UPSTREAM_TO_PUBLIC_ID[id] ?? id
+        const makeEntry = (entryId, hidden) => {
+          const entry = {
+            ...base,
+            id: entryId,
+            name: m.name,
+            // 扁平 DEFAULT_MODELS（context/output/tools/image）转宿主 OpenCode 形状
+            limit: m.limit ?? { context: m.context ?? 200000, output: m.output ?? 32768 },
+            api: { ...apiBase, id: entryId },
+            capabilities: {
+              ...(base.capabilities ?? {}),
+              reasoning: m.reasoning ?? false,
+              toolcall: m.tools ?? true,
+              attachment: m.image ?? false,
+              input: m.image ? { text: true, image: true } : { text: true },
+              output: { text: true },
+            },
+          }
+          if ("url" in base) entry.url = DIRECT_BASE
+          if ("npm" in base) entry.npm = "@ai-sdk/anthropic"
+          if (hidden) entry.disabled = true
+          return entry
+        }
+        out[pub] = makeEntry(pub, false)
+        if (pub !== id) out[id] = makeEntry(id, true)
+      }
+      return out
+    },
+  },
+})
+
+export const _internal = {
+  isAbort,
+  generateDpopKey,
+  dpopProof,
+  startDeviceCode,
+  pollDeviceToken,
+  refreshAccessToken,
+  collectSnapshot,
+  calculateMachineIdentity,
+  encodeMachineIdentity,
+  machineIdentityHeader,
+  readAccountUsage,
+  fetchFundedModels,
+}
