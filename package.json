@@ -1,0 +1,17 @@
+{
+  "name": "magpie-plugin-freecode",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "keywords": ["magpie", "magpie-plugin", "opencode", "freecode"],
+  "license": "MIT",
+  "magpie": {
+    "name": "Freecode",
+    "summary": {
+      "zh": "Freecode 云端免费模型（设备码登录，独立 Chrome 窗口）",
+      "en": "Freecode free cloud models (device-code sign-in, isolated Chrome window)"
+    },
+    "maxConcurrency": 4,
+    "icon": "data:image/svg+xml,g%3E"
+  }
+}
