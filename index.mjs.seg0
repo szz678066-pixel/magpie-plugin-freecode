@@ -1,0 +1,280 @@
+// opencode-freecode-auth
+// Turns Freecode (https://freecode.sh) into a magpie / OpenCode provider.
+//
+// Two ways to be signed in:
+//
+//   1. Local relay (the original path). Freecode desktop exposes an
+//      Anthropic Messages compatible relay on 127.0.0.1:<random port>. The port
+//      and key live in
+//        <FREECODE_HOME | ~/.freecode>/native/desktop/config/opencode/opencode.json
+//      and change every time Freecode restarts, so the file is re-read on every
+//      request instead of pinning the values at login time.
+//
+//   2. OAuth device-code login (works without Freecode desktop installed).
+//      The plugin runs the same device flow Freecode's CLI uses against
+//      https://auth.freecode.sh, keeps the DPoP key, and talks to
+//      https://api.freecode.sh/api/workspace/inference/v1/messages directly
+//      with DPoP proofs and Freecode's desktop headers.
+//
+// The relay and the API both pass the caller's User-Agent through, and
+// Cloudflare rejects unknown agents (error 1010), so every request is sent
+// with Freecode's own agent string.
+
+import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs"
+import { homedir, hostname, arch, cpus, totalmem, networkInterfaces, release, type, tmpdir } from "node:os"
+import { basename, join } from "node:path"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
+import { execFile, execFileSync } from "node:child_process"
+import { gzipSync } from "node:zlib"
+
+// —— magpie 定制：每次登录开独立隔离 Chrome 窗口 ——
+import { openIsolatedWindow } from "./chrome-login.mjs"
+
+const PROVIDER = "freecode"
+const RELAY_UA = "opencode/latest/2.5.1/cli"
+const FALLBACK_ORIGIN = "http://127.0.0.1:59741"
+const CONFIG_REL = ["native", "desktop", "config", "opencode", "opencode.json"]
+
+const AUTH_ORIGIN = "https://auth.freecode.sh"
+const API_ORIGIN = "https://api.freecode.sh"
+const CLIENT_ID = "freecode-cli"
+const SCOPE = "openid profile email offline_access freecode:inference"
+const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+const DIRECT_BASE = API_ORIGIN + "/api/workspace/inference/v1"
+const DESKTOP_VERSION = "0.1.0-rc.2035"
+const MACHINE_IDENTITY_VERSION = 1
+
+const DEFAULT_MODELS = {
+  free: { name: "DeepSeek 4.1 Flash 12-14", context: 200000, output: 32768, image: true },
+  "muse-ember": { name: "Muse Ember 1.1", context: 200000, output: 32768, image: true },
+  "gemini-neon": { name: "Gemini Helium", context: 200000, output: 32768, image: true },
+}
+
+// Public model id mapping. Freecode's upstream only accepts its own model ids
+// (e.g. "free"); fetch rewrites public ids back to upstream ids on the wire.
+const UPSTREAM_TO_PUBLIC_ID = {
+  free: "deepseek-4.1-flash",
+}
+const PUBLIC_TO_UPSTREAM_ID = {
+  "deepseek-4.1-flash": "free",
+}
+
+// ---------------------------------------------------------------------------
+// Local Freecode desktop relay (mode 1)
+// ---------------------------------------------------------------------------
+
+function configPath() {
+  const home = process.env.FREECODE_HOME || join(homedir(), ".freecode")
+  return join(home, ...CONFIG_REL)
+}
+
+function normalizeOrigin(value) {
+  if (typeof value !== "string" || !value) return undefined
+  try {
+    const u = new URL(value)
+    return u.origin
+  } catch {
+    return undefined
+  }
+}
+
+function relayFromConfig(cfg) {
+  const plugins = Array.isArray(cfg?.plugins) ? cfg.plugins : []
+  for (const plugin of plugins) {
+    const opts = plugin?.options
+    if (opts && typeof opts.relayKey === "string" && opts.relayKey) {
+      const origin = normalizeOrigin(opts.relayOrigin)
+      if (origin) return { relayOrigin: origin, relayKey: opts.relayKey }
+    }
+  }
+  const settings = cfg?.providers?.[PROVIDER]?.settings
+  if (settings && typeof settings.apiKey === "string" && settings.apiKey) {
+    const origin = normalizeOrigin(settings.baseURL)
+    if (origin) return { relayOrigin: origin, relayKey: settings.apiKey }
+  }
+  return null
+}
+
+function readLocal() {
+  const path = configPath()
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const raw = readFileSync(path, "utf8").replace(/^\uFEFF/, "")
+      const cfg = JSON.parse(raw)
+      const relay = relayFromConfig(cfg)
+      if (relay) return { ...relay, path, cfg }
+      return null
+    } catch {
+      // Freecode rewrites this file while it runs; retry once.
+    }
+  }
+  return null
+}
+
+function modelsFromConfig(cfg) {
+  const out = {}
+  const src = cfg?.providers?.[PROVIDER]?.models
+  if (src && typeof src === "object" && !Array.isArray(src)) {
+    for (const [id, m] of Object.entries(src)) {
+      if (!m || typeof m !== "object") continue
+      const inputs = Array.isArray(m?.capabilities?.input) ? m.capabilities.input : ["text"]
+      out[id] = {
+        name: m?.name ?? id,
+        limit: {
+          context: m?.limit?.context ?? 200000,
+          output: m?.limit?.output ?? 32768,
+        },
+        reasoning: m?.capabilities?.reasoning === true,
+        tools: m?.capabilities?.tools !== false,
+        image: inputs.includes("image"),
+      }
+    }
+  }
+  if (Object.keys(out).length === 0) {
+    for (const [id, m] of Object.entries(DEFAULT_MODELS)) {
+      out[id] = {
+        name: m.name,
+        limit: { context: m.context, output: m.output },
+        reasoning: false,
+        tools: true,
+        image: m.image,
+      }
+    }
+  }
+  return out
+}
+
+function configModels(models) {
+  const out = {}
+  for (const [id, m] of Object.entries(models)) {
+    const entry = {
+      name: m.name,
+      // DEFAULT_MODELS 写的是扁平 context/output，配置表里要 limit:{context,output}；
+      // 直接写 m.limit 会让 limit 变成 undefined（宿主按 0 显示）。
+      limit: m.limit ?? { context: m.context ?? 200000, output: m.output ?? 32768 },
+      tool_call: m.tools,
+      modalities: { input: m.image ? ["text", "image"] : ["text"] },
+    }
+    if (m.reasoning) entry.reasoning = true
+    const pub = UPSTREAM_TO_PUBLIC_ID[id] ?? id
+    out[pub] = entry
+    if (pub !== id) out[id] = { ...entry, disabled: true }
+  }
+  return out
+}
+
+async function mapRequestModelBody(rawBody, method, headers) {
+  if (!rawBody || method === "GET" || method === "HEAD") return rawBody
+  let text
+  if (typeof rawBody === "string") {
+    text = rawBody
+  } else if (rawBody instanceof Uint8Array || rawBody instanceof ArrayBuffer) {
+    text = Buffer.from(rawBody).toString("utf8")
+  } else if (typeof rawBody.getReader === "function" || typeof rawBody[Symbol.asyncIterator] === "function") {
+    try {
+      text = await new Response(rawBody).text()
+    } catch {
+      return rawBody
+    }
+    headers.delete("content-length")
+  } else {
+    return rawBody
+  }
+  try {
+    const obj = JSON.parse(text)
+    if (obj && typeof obj === "object" && typeof obj.model === "string") {
+      const mapped = PUBLIC_TO_UPSTREAM_ID[obj.model]
+      if (mapped) {
+        obj.model = mapped
+        headers.delete("content-length")
+        return JSON.stringify(obj)
+      }
+    }
+  } catch {}
+  return text
+}
+
+function errorResponse(status, message) {
+  return new Response(
+    JSON.stringify({ type: "error", error: { type: "api_error", message } }),
+    { status, headers: { "content-type": "application/json" } },
+  )
+}
+
+function describeReadFailure() {
+  return (
+    "找不到 Freecode 的本地 relay 配置（" + configPath() + "）。" +
+    "请先启动 Freecode 桌面端并完成登录；或者用「浏览器登录（设备码）」方式登录。"
+  )
+}
+
+function isAbort(err, init) {
+  return Boolean(
+    init?.signal?.aborted ||
+      err?.name === "AbortError" ||
+      err?.name === "TimeoutError" ||
+      err?.code === "ABORT_ERR",
+  )
+}
+
+async function relayFetch(input, init, fallback) {
+  const local = readLocal()
+  const origin = local?.relayOrigin ?? fallback?.relayOrigin
+  const key = local?.relayKey ?? fallback?.relayKey
+  if (!origin || !key) return errorResponse(503, describeReadFailure())
+
+  const isRequest = input && typeof input === "object" && typeof input.url === "string"
+  const rawUrl = typeof input === "string" ? input : isRequest ? input.url : undefined
+  let url
+  try {
+    url = new URL(rawUrl ?? "/v1/messages", origin)
+  } catch {
+    url = new URL("/v1/messages", origin)
+  }
+  const target = new URL(origin)
+  url.protocol = target.protocol
+  url.host = target.host
+
+  const headers = new Headers(init?.headers ?? (isRequest ? input.headers : undefined))
+  headers.delete("authorization")
+  headers.delete("x-api-key")
+  headers.delete("host")
+  headers.set("authorization", "Bearer " + key)
+  headers.set("x-api-key", key)
+  headers.set("user-agent", RELAY_UA)
+
+  const method = String(init?.method ?? (isRequest ? input.method : "POST")).toUpperCase()
+  const hasBody = method !== "GET" && method !== "HEAD"
+  let body = init?.body !== undefined ? init.body : isRequest && hasBody ? input.body : undefined
+  if (hasBody && body !== undefined) body = await mapRequestModelBody(body, method, headers)
+  const request = new Request(url, {
+    method,
+    headers,
+    ...(hasBody && body !== undefined ? { body } : {}),
+    ...(body && typeof body === "object" && "getReader" in body ? { duplex: "half" } : {}),
+    signal: init?.signal ?? (isRequest ? input.signal : undefined),
+  })
+
+  try {
+    return await fetch(request)
+  } catch (err) {
+    if (isAbort(err, init)) throw err
+    return errorResponse(
+      503,
+      "无法连接 Freecode 本地 relay（" + origin + "）：" + (err?.message ?? String(err)) +
+        "。请确认 Freecode 桌面端正在运行，或改用「浏览器登录（设备码）」。",
+    )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DPoP + OAuth device code (mode 2, no Freecode desktop needed)
+// ---------------------------------------------------------------------------
+
+const encoder = new TextEncoder()
+const b64u = (bytes) => Buffer.from(bytes).toString("base64url")
+const sha256b64u = (text) => b64u(createHash("sha256").update(text).digest())
+
+function cleanJwk(jwk) {
+  return { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, d: jwk.d, key_ops: ["sign"], ext: true }
+}
