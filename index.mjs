@@ -272,8 +272,30 @@ async function readServerClockOffset(authOrigin) {
 }
 
 // 带 nonce 缓存与 clock_skew 重试的 DPoP 请求执行器
+// DPoP-Nonce 按账号隔离缓存（key = uid/accountKey/seed.uuid/jwk thumbprint），绝不跨账号共享服务端下发的 nonce
+const dpopNonceStore = new Map(); // key -> { nonce, at }
+const DPOP_NONCE_TTL_MS = 10 * 60_000;
+function nonceScopeKey(privateJwk, authMeta, seed, url) {
+  const explicit = authMeta?.uid || authMeta?.accountKey || seed?.uuid || authMeta?.machineSeed?.uuid;
+  if (explicit) return `u:${explicit}`;
+  if (privateJwk?.x) return `j:${privateJwk.x}`;
+  return `url:${new URL(url).origin}`;
+}
+function rememberDpopNonce(scopeKey, nonce) {
+  if (!scopeKey || !nonce) return;
+  dpopNonceStore.set(scopeKey, { nonce: String(nonce), at: Date.now() });
+  if (dpopNonceStore.size > 512) {
+    for (const [k, v] of dpopNonceStore) if (Date.now() - v.at > DPOP_NONCE_TTL_MS) dpopNonceStore.delete(k);
+  }
+}
+function cachedDpopNonce(scopeKey) {
+  const hit = dpopNonceStore.get(scopeKey);
+  if (!hit || Date.now() - hit.at > DPOP_NONCE_TTL_MS) return undefined;
+  return hit.nonce;
+}
+
 async function dpopFetch({ url, method = "GET", body, privateJwk, accessToken, authMeta, seed, extraHeaders = {}, signal, timeoutMs = 60_000 }) {
-  const nonceStoreKey = authMeta?.accountKey || seed?.uuid || url;
+  const scopeKey = nonceScopeKey(privateJwk, authMeta, seed, url);
   const clockOffsetMs = Number(authMeta?._clockOffsetMs || 0);
   const buildInit = (nonce) => {
     const headers = {
@@ -288,15 +310,21 @@ async function dpopFetch({ url, method = "GET", body, privateJwk, accessToken, a
     return { method, headers, ...(body !== undefined && body !== null ? { body } : {}) };
   };
 
-  let res = await fetchWithTimeout(url, { ...buildInit(authMeta?.dpopNonce), signal }, timeoutMs);
+  const firstNonce = cachedDpopNonce(scopeKey) || authMeta?.dpopNonce;
+  let res = await fetchWithTimeout(url, { ...buildInit(firstNonce), signal }, timeoutMs);
+  const firstHeaderNonce = res.headers.get("dpop-nonce");
+  if (firstHeaderNonce && res.status === 200) rememberDpopNonce(scopeKey, firstHeaderNonce);
   // 服务端要求 use_dpop_nonce 或在响应头下发 DPoP-Nonce 时，取 nonce 重签重试一次
-  if (res.status === 400 || res.status === 401 || res.headers.get("dpop-nonce")) {
-    const respNonce = res.headers.get("dpop-nonce");
+  if (res.status === 400 || res.status === 401 || firstHeaderNonce) {
+    const respNonce = firstHeaderNonce;
     const cloneText = await res.clone().text().catch(() => "");
     const needNonce = Boolean(respNonce && (res.status === 401 || /nonce/i.test(cloneText))) || /use_dpop_nonce/i.test(cloneText);
     if (needNonce && respNonce) {
-      authMeta.dpopNonce = respNonce;
+      rememberDpopNonce(scopeKey, respNonce);
+      try { res.body?.cancel?.(); } catch {}
       res = await fetchWithTimeout(url, { ...buildInit(respNonce), signal }, timeoutMs);
+      const nextNonce = res.headers.get("dpop-nonce");
+      if (nextNonce) rememberDpopNonce(scopeKey, nextNonce);
     }
   }
   return res;
@@ -486,9 +514,14 @@ async function ensureFreshAuth(getAuth, force = false, client = null) {
   if (!force && a.access && exp > Date.now() + 15_000) return a;
   if (meta.dpopRefreshToken || a.refresh) {
     const next = await renewTokensForAuth(a);
-    // 关键：上游已轮换 refresh_token，必须把新凭证对持久化回宿主槽位，否则重启后旧 RT 失效掉登录
+    // 关键：上游已轮换 refresh_token，必须把新凭证对持久化回宿主槽位（path 只写 id，由宿主 keyFor 映射当前子槽，绝不写死 account 防串槽）。
+    // metadata 深合并保留 dpopPrivateJwk / machineSeed / installationId 等，防止下次请求换私钥导致 403 device_verification_required。
+    const persistBody = {
+      ...a, ...next,
+      metadata: { ...(a.metadata || {}), ...(next.metadata || {}), dpopPrivateJwk: next.metadata?.dpopPrivateJwk || a.metadata?.dpopPrivateJwk },
+    };
     if (client?.auth?.set && next?.access) {
-      try { await client.auth.set({ path: { id: PROVIDER_ID }, body: next }); } catch {}
+      try { await client.auth.set({ path: { id: PROVIDER_ID }, body: persistBody }); } catch {}
     }
     return next;
   }
@@ -842,9 +875,13 @@ async function convertInferenceResponse(res, model, wantStream) {
   const ct = String(res2.headers.get("content-type") || "").toLowerCase();
   if (res2.status !== 200) {
     const t = await res2.text().catch(() => "");
-    const err = new Error(`FreeCode 推理失败 HTTP ${res2.status}: ${t.slice(0, 300)}`);
-    err.status = res2.status;
-    err.expired = res2.status === 401;
+    const isHtml = /<!doctype html|<html|captcha|cloudflare/i.test(t);
+    const err = new Error(`FreeCode 推理失败 HTTP ${res2.status}: ${t.slice(0, 260)}`);
+    err.status = res2.status === 403 && isHtml ? 503 : res2.status;
+    // 只有真 401（非 HTML/WAF 页）才算登录失效；403 风控/权限、429 限流一律保号
+    err.expired = res2.status === 401 && !isHtml && !/device_verification_required/i.test(t);
+    err.retryAfter = res2.headers.get("retry-after") || (res2.status === 429 ? "3600" : undefined);
+    if (!err.expired) err.signIn = "kept";
     throw err;
   }
   if (ct.includes("text/event-stream")) {
@@ -1040,8 +1077,12 @@ async function handleChatCompletions(getAuth, body, incomingHeaders, client = nu
     }
     return await convertInferenceResponse(res, requestedModel, wantStream);
   } catch (e) {
-    const st = Number(e?.status || 502);
-    return errorResponse(st >= 400 && st < 600 ? st : 502, e?.message || String(e), e?.expired || st === 401 ? "expired" : "kept");
+    let st = Number(e?.status || 502);
+    if (st === 403) st = 503; // 上游 403 风控/权限拒绝统一回 503 + kept，防宿主误判或全号拉黑
+    const out = errorResponse(st >= 400 && st < 600 ? st : 502, e?.message || String(e), e?.expired === true ? "expired" : "kept");
+    if (e?.retryAfter) out.headers.set("retry-after", String(e.retryAfter));
+    else if (st === 429) out.headers.set("retry-after", "3600");
+    return out;
   }
 }
 
@@ -1716,7 +1757,7 @@ export const _internal = {
   sha256b64url, b64url, fromB64url, jwtExpiresAtMs, jwtClaim,
   newMachineSeed, machineIdentityHeader, stableJson,
   dpopFetch, postTokenForm, registerDeviceAndGetSession, renewTokensForAuth, ensureFreshAuth,
-  inflightMap, rotatedPairCache, lookupRotatedPair, mergeCookieJar, cookieJarToHeader, collectSetCookies, cookieSessionCheck,
+  inflightMap, rotatedPairCache, lookupRotatedPair, mergeCookieJar, cookieJarToHeader, collectSetCookies, cookieSessionCheck, dpopNonceStore, cachedDpopNonce, rememberDpopNonce,
   buildAnthropicRequest, anthropicJsonToOpenai, anthropicSseToOpenaiStream, convertInferenceResponse, unwrapProgressEnvelope,
   fetchFundedModels, toProviderModels, handleUsage, handleChatCompletions,
   deviceCodeMethod, chromeBrowserLoginMethod, pasteTokenMethod,
