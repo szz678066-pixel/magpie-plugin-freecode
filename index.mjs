@@ -414,7 +414,7 @@ async function renewTokensForAuth(auth) {
 
     const u = profile?.user || {};
     const accountId = u.name || u.email || meta.email || auth.accountId || (jwtClaim(access, "sub") || "freecode");
-    return {
+    const mergedAuth = {
       type: "oauth",
       access,
       refresh: nextRt, // RT 轮换：原样返回新 refresh_token 供宿主写回
@@ -433,7 +433,29 @@ async function renewTokensForAuth(auth) {
         credentialKind: "dpop",
       },
     };
+    cacheRotatedPair(auth, mergedAuth);
+    return mergedAuth;
   });
+}
+
+// 内存缓存最近一次续期得到的凭证对（key 为旧 RT 或账号 uid）：防止宿主进程重启前或并发请求再次使用已被轮换作废的旧 RT
+const rotatedPairCache = new Map();
+function cacheRotatedPair(oldAuth, newAuth) {
+  const keys = [oldAuth?.refresh, oldAuth?.metadata?.dpopRefreshToken, credCacheKeyOf(oldAuth)].filter(Boolean).map(String);
+  for (const k of keys) {
+    rotatedPairCache.set(k, newAuth);
+  }
+  while (rotatedPairCache.size > 128) rotatedPairCache.delete(rotatedPairCache.keys().next().value);
+}
+function credCacheKeyOf(auth) {
+  return auth?.uid || auth?.accountId || auth?.email || "default";
+}
+function lookupRotatedPair(oldAuth) {
+  const k1 = oldAuth?.refresh && String(oldAuth.refresh);
+  if (k1 && rotatedPairCache.has(k1)) return rotatedPairCache.get(k1);
+  const k2 = oldAuth?.metadata?.dpopRefreshToken && String(oldAuth.metadata.dpopRefreshToken);
+  if (k2 && rotatedPairCache.has(k2)) return rotatedPairCache.get(k2);
+  return null;
 }
 
 // 单飞去重 Map
@@ -446,16 +468,29 @@ function singleFlight(key, fn) {
 }
 
 // 获取有效凭证（若临近过期或强制刷新则先续期）
-async function ensureFreshAuth(getAuth, force = false) {
-  const a = await getAuth();
+async function ensureFreshAuth(getAuth, force = false, client = null) {
+  let a = await getAuth();
   if (!a) throw Object.assign(new Error("FreeCode 未登录"), { status: 401, expired: true });
+  // 若磁盘上还是旧 RT，而本进程刚刚轮换过新 RT（宿主尚未写回或写回失败），优先沿用内存中最新的一对凭证，避免旧 RT 二次消费
+  const cached = lookupRotatedPair(a);
+  if (cached && cached.access && cached.expires > Date.now() + 15_000 && (!force || a.access === cached.access)) {
+    // 若磁盘仍然持有旧 RT，则顺便补写回宿主
+    if (a.refresh !== cached.refresh && client?.auth?.set) {
+      client.auth.set({ path: { id: PROVIDER_ID }, body: cached }).catch(() => {});
+    }
+    a = cached;
+  }
   const meta = a.metadata || {};
-  // Cookie 会话模式：无 OAuth token，直接返回当前凭证（由 usage / chat 走 cookie 流程）
   if (meta.credentialKind === "cookie" || meta.sessionCookieJar) return a;
   const exp = Number(a.expires || 0);
   if (!force && a.access && exp > Date.now() + 15_000) return a;
   if (meta.dpopRefreshToken || a.refresh) {
-    return renewTokensForAuth(a);
+    const next = await renewTokensForAuth(a);
+    // 关键：上游已轮换 refresh_token，必须把新凭证对持久化回宿主槽位，否则重启后旧 RT 失效掉登录
+    if (client?.auth?.set && next?.access) {
+      try { await client.auth.set({ path: { id: PROVIDER_ID }, body: next }); } catch {}
+    }
+    return next;
   }
   if (a.access && exp > Date.now()) return a;
   throw Object.assign(new Error("FreeCode access_token 已过期且无 refresh_token"), { status: 401, expired: true });
@@ -941,12 +976,12 @@ async function sendInferenceOnce({ anthropicBody, model, cred, conversationHint,
 }
 
 // 主聊天流程（支持 401 自动续期重试一次、403 device_verification_required 重新登记设备重试一次、403 desktop_client_required 走 resumable）
-async function handleChatCompletions(getAuth, body, incomingHeaders) {
+async function handleChatCompletions(getAuth, body, incomingHeaders, client = null) {
   const wantStream = body.stream === true;
   const requestedModel = String(body.model || "free");
 
   let cred;
-  try { cred = await ensureFreshAuth(getAuth, false); }
+  try { cred = await ensureFreshAuth(getAuth, false, client); }
   catch (e) { return errorResponse(e?.status || 401, e?.message || e, e?.expired ? "expired" : "kept"); }
 
   // Cookie 会话账号未走 OAuth DPoP：明确告知使用设备码登录以获得推理 token（同时完成一次会话保活）
@@ -979,7 +1014,7 @@ async function handleChatCompletions(getAuth, body, incomingHeaders) {
     // 1) 401：强制续期后重试一次
     if (res.status === 401) {
       try { await res.text(); } catch {}
-      cred = await ensureFreshAuth(getAuth, true);
+      cred = await ensureFreshAuth(getAuth, true, client);
       res = await sendInferenceOnce({ anthropicBody, model: upstreamModel, cred, conversationHint: convHint });
     }
     // 2) 403：设备未验证则重新 registerDevice 后重试；desktop_client_required 则走 resumable 线格式
@@ -1083,9 +1118,9 @@ function toProviderModels(fmList) {
 }
 
 // usage：查询免费今日额度、并发槽位与累计用量（不挂 checkin，FreeCode 无签到接口）
-async function handleUsage(getAuth) {
+async function handleUsage(getAuth, client = null) {
   try {
-    const cred = await ensureFreshAuth(getAuth, false);
+    const cred = await ensureFreshAuth(getAuth, false, client);
     const origins = originsFromAuth(cred);
     const meta = cred.metadata || {};
     const windows = [];
@@ -1576,6 +1611,7 @@ async function refreshTokensForPasted({ rt, jwk, machineSeed, installationId }) 
 // 插件工厂（唯一默认导出函数；辅助工具集中在 _internal）
 // ---------------------------------------------------------------------------
 export async function FreecodePlugin(input = {}, options = {}) {
+  const client = input?.client || options?.client;
   const defaultModels = toProviderModels([{ id: "free", label: "Free (DeepSeek V4.1 Flash)" }, { id: "muse-ember", label: "Muse Ember" }, { id: "gemini-neon", label: "Gemini Neon" }]);
   return {
     async config(config) {
@@ -1591,7 +1627,7 @@ export async function FreecodePlugin(input = {}, options = {}) {
       async models(provider, { auth } = {}) {
         if (!auth || auth.type !== "oauth") return provider.models || defaultModels;
         try {
-          const cred = await ensureFreshAuth(async () => auth);
+          const cred = await ensureFreshAuth(async () => auth, false, client);
           const fm = await fetchFundedModels(cred);
           const out = toProviderModels(fm);
           for (const [k, v] of Object.entries(provider.models || {})) if (out[k]) out[k] = { ...out[k], ...v, id: k };
@@ -1629,7 +1665,7 @@ export async function FreecodePlugin(input = {}, options = {}) {
         }
       },
       async usage(getAuth) {
-        return handleUsage(getAuth);
+        return handleUsage(getAuth, client);
       },
       async loader(getAuth) {
         return {
@@ -1645,7 +1681,7 @@ export async function FreecodePlugin(input = {}, options = {}) {
 
             if (/\/models\/?$/.test(pathname)) {
               try {
-                const cred = await ensureFreshAuth(getAuth);
+                const cred = await ensureFreshAuth(getAuth, false, client);
                 const fm = await fetchFundedModels(cred);
                 const ids = Array.isArray(fm) ? fm : fm.models;
                 return new Response(JSON.stringify({
@@ -1666,7 +1702,7 @@ export async function FreecodePlugin(input = {}, options = {}) {
             } catch {
               return errorResponse(400, "请求体不是有效 JSON");
             }
-            return handleChatCompletions(getAuth, body, headersObj);
+            return handleChatCompletions(getAuth, body, headersObj, client);
           },
         };
       },
@@ -1680,7 +1716,7 @@ export const _internal = {
   sha256b64url, b64url, fromB64url, jwtExpiresAtMs, jwtClaim,
   newMachineSeed, machineIdentityHeader, stableJson,
   dpopFetch, postTokenForm, registerDeviceAndGetSession, renewTokensForAuth, ensureFreshAuth,
-  inflightMap, mergeCookieJar, cookieJarToHeader, collectSetCookies, cookieSessionCheck,
+  inflightMap, rotatedPairCache, lookupRotatedPair, mergeCookieJar, cookieJarToHeader, collectSetCookies, cookieSessionCheck,
   buildAnthropicRequest, anthropicJsonToOpenai, anthropicSseToOpenaiStream, convertInferenceResponse, unwrapProgressEnvelope,
   fetchFundedModels, toProviderModels, handleUsage, handleChatCompletions,
   deviceCodeMethod, chromeBrowserLoginMethod, pasteTokenMethod,
