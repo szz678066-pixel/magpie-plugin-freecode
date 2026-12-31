@@ -3,15 +3,17 @@
   "version": "1.0.0",
   "type": "module",
   "main": "./index.mjs",
-  "keywords": ["magpie", "magpie-plugin", "opencode", "freecode"],
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "chrome-login.mjs"
+  ],
+  "description": "FreeCode 供应商插件（自研）：OAuth 设备码 + ES256 DPoP 密钥绑定与自动续期，Anthropic Messages 桥接 OpenAI 兼容接口",
   "license": "MIT",
   "magpie": {
-    "name": "Freecode",
-    "summary": {
-      "zh": "Freecode 云端免费模型（设备码登录，独立 Chrome 窗口）",
-      "en": "Freecode free cloud models (device-code sign-in, isolated Chrome window)"
-    },
-    "maxConcurrency": 4,
-    "icon": "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2264%22%20height%3D%2264%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2212%22%20fill%3D%22%237c3aed%22%2F%3E%3Ctext%20x%3D%2232%22%20y%3D%2244%22%20font-family%3D%22system-ui%2Csans-serif%22%20font-size%3D%2234%22%20font-weight%3D%22700%22%20fill%3D%22%23fff%22%20text-anchor%3D%22middle%22%3Ef%3C%2Ftext%3E%3C%2Fsvg%3E"
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJnIiB4MT0iNiIgeTE9IjQiIHgyPSI1OCIgeTI9IjYwIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iIzJFMTA2NSIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjAuNTUiIHN0b3AtY29sb3I9IiMxRTFCNEIiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMDkwNDE0Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJmZyIgeDE9IjE0IiB5MT0iMTQiIHgyPSI1MCIgeTI9IjUyIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI0U5RDVGRiIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjAuNSIgc3RvcC1jb2xvcj0iI0MwODRGQyIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM4QjVDRjYiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgogIDxyZWN0IHg9IjIiIHk9IjIiIHdpZHRoPSI2MCIgaGVpZ2h0PSI2MCIgcng9IjE2IiBmaWxsPSJ1cmwoI2JnKSIvPgogIDxyZWN0IHg9IjIuNzUiIHk9IjIuNzUiIHdpZHRoPSI1OC41IiBoZWlnaHQ9IjU4LjUiIHJ4PSIxNS4yNSIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjQTg1NUY3IiBzdHJva2Utb3BhY2l0eT0iMC40NSIgc3Ryb2tlLXdpZHRoPSIxLjUiLz4KICA8cGF0aCBkPSJNMTUgMjMgSDQ5IEw0Ni41IDI5LjUgSDQxIFY0Ni41IEM0MSA1MC41IDM4LjUgNTIuNSAzNSA1Mi41IEgzMy41IFYyOS41IEgyNy41IFY0NyBDMjcuNSA1MCAyNS41IDUyIDIyLjUgNTIgSDIwLjUgVjI5LjUgSDE1IFoiIGZpbGw9InVybCgjZmcpIi8+CiAgPGNpcmNsZSBjeD0iNDgiIGN5PSIxNiIgcj0iMy41IiBmaWxsPSIjMjJEM0VFIi8+Cjwvc3ZnPg=="
   }
 }
