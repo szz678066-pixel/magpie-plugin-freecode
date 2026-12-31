@@ -8,8 +8,8 @@
 //  3. 支持 DPoP-Nonce（use_dpop_nonce 或 DPoP-Nonce 响应头）自动带 nonce 重试、clock_skew 服务器时钟校准。
 //  4. 登录只自开独立 Google Chrome（chrome.exe），绝不使用 Edge 或系统默认浏览器。
 import crypto from "node:crypto";
-import zlib from "node:zlib";
 import fs from "node:fs";
+import path from "node:path";
 import http from "node:http";
 import { launchChromeWindow } from "./chrome-login.mjs";
 
@@ -34,7 +34,7 @@ const PATH_USAGE = "/api/workspace/usage";
 const PATH_SLOTS = "/api/workspace/account-slots/status";
 const PATH_COOKIE_GET_SESSION = "/api/auth/get-session";
 
-const CLIENT_VERSION = "0.1.0-rc.2035";
+const CLIENT_VERSION = "0.1.0-rc.2049";
 const USER_AGENT = `FreeCode/${CLIENT_VERSION}`;
 const EXPIRY_SKEW_MS = 60_000;
 const REFRESH_LEAD_MS = 120_000;
@@ -869,6 +869,229 @@ function errorResponse(status, message, signIn) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// 桌面本机 Relay 直连 & desktop_client_required 防刷熔断（45min，落盘持久化）
+// ---------------------------------------------------------------------------
+const DESKTOP_OPENCODE_RELAY_CONFIG = path.join(
+  process.env.USERPROFILE || process.env.HOME || "",
+  ".freecode", "native", "desktop", "config", "opencode", "opencode.json",
+);
+const MANUAL_RELAY_CONFIG = "D:/MagpieData/freecode/relay.json";
+const GATE_CACHE_FILE = "D:/MagpieData/freecode/gate-cache.json";
+const GATE_TTL_MS = 45 * 60_000;
+const gateCircuitMap = new Map(); // key -> { at, until, disk }
+let gateCacheMtime = null;
+
+function isLoopbackRelayUrl(u) {
+  const s = String(u || "").trim().toLowerCase();
+  return s.startsWith("http://127.0.0.1") || s.startsWith("http://localhost") || s.startsWith("http://[::1]");
+}
+function isHttpUrl(u) {
+  return /^https?:\/\/\S+$/i.test(String(u || "").trim());
+}
+function cleanRelayKey(k) {
+  const s = String(k || "").trim();
+  if (!s || /^\{env:/i.test(s)) return "";
+  return s;
+}
+
+function findDesktopRelayInJson(root) {
+  const seen = new WeakSet();
+  const walk = (node, ancestors) => {
+    if (!node || typeof node !== "object") return null;
+    if (seen.has(node)) return null;
+    seen.add(node);
+    if (!Array.isArray(node)) {
+      const rawBase = node.baseURL || node.baseUrl || "";
+      const base = typeof rawBase === "string" ? rawBase.trim() : "";
+      if (base && isLoopbackRelayUrl(base)) {
+        const containers = [
+          node.options,
+          node,
+          ...[...ancestors].reverse().map((a) => a?.options),
+          ...[...ancestors].reverse(),
+        ];
+        let key = "";
+        for (const c of containers) {
+          if (!c || typeof c !== "object") continue;
+          key = cleanRelayKey(c.apiKey || c.relayKey);
+          if (key) break;
+        }
+        if (key) return { baseURL: base.replace(/\/+$/, ""), relayKey: key, source: "desktop" };
+      }
+    }
+    for (const v of Object.values(node)) {
+      if (v && typeof v === "object") {
+        const hit = walk(v, [...ancestors, node]);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  return walk(root, []);
+}
+
+// 返回 { baseURL, relayKey, source } 或 null；每次实时读取，桌面端启动后无需重启 Magpie 即生效
+function resolveDesktopRelay() {
+  try {
+    if (process.env.USERPROFILE || process.env.HOME) {
+      if (fs.existsSync(DESKTOP_OPENCODE_RELAY_CONFIG)) {
+        const j = JSON.parse(fs.readFileSync(DESKTOP_OPENCODE_RELAY_CONFIG, "utf8"));
+        const hit = findDesktopRelayInJson(j);
+        if (hit) return hit;
+      }
+    }
+  } catch (e) {
+    console.debug("[freecode] parse desktop opencode.json failed:", e?.message);
+  }
+  try {
+    if (fs.existsSync(MANUAL_RELAY_CONFIG)) {
+      const j = JSON.parse(fs.readFileSync(MANUAL_RELAY_CONFIG, "utf8"));
+      const base = String(j?.baseURL || j?.baseUrl || j?.url || "").trim();
+      const key = cleanRelayKey(j?.relayKey || j?.apiKey || j?.key);
+      if (base && isHttpUrl(base) && key) {
+        return { baseURL: base.replace(/\/+$/, ""), relayKey: key, source: "manual" };
+      }
+    }
+  } catch (e) {
+    console.debug("[freecode] parse manual relay.json failed:", e?.message);
+  }
+  return null;
+}
+
+async function fetchViaDesktopRelay(relay, body, signal) {
+  const url = String(relay.baseURL).replace(/\/+$/, "") + "/chat/completions";
+  const payload = { ...body };
+  if (typeof payload.model === "string" && payload.model.startsWith("freecode/")) {
+    payload.model = payload.model.slice("freecode/".length);
+  }
+  try {
+    return await globalThis.fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + relay.relayKey },
+      body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (e) {
+    console.debug("[freecode] desktop relay fetch failed:", e?.message);
+    return desktopGateResponse("upstream desktop relay temporarily unavailable; credentials kept, retry shortly", "desktop_relay_unavailable");
+  }
+}
+
+function credGateKeys(cred) {
+  const meta = cred?.metadata || {};
+  const out = [];
+  if (meta.installationId || cred?.installationId) out.push("inst:" + String(meta.installationId || cred.installationId));
+  if (meta.machineSeed?.uuid) out.push("seed:" + String(meta.machineSeed.uuid));
+  if (cred?.uid || meta.uid) out.push("uid:" + String(cred.uid || meta.uid));
+  if (cred?.accountId) out.push("acct:" + String(cred.accountId));
+  if (!out.length && cred?.refresh) out.push("rt:" + sha256b64url(String(cred.refresh)).slice(0, 24));
+  return [...new Set(out)];
+}
+
+function loadGateCacheFromDisk() {
+  try {
+    const st = fs.statSync(GATE_CACHE_FILE);
+    if (gateCacheMtime !== null && st.mtimeMs === gateCacheMtime) return;
+    gateCacheMtime = st.mtimeMs;
+    const raw = JSON.parse(fs.readFileSync(GATE_CACHE_FILE, "utf8"));
+    const entries = raw && typeof raw === "object" ? (raw.entries && typeof raw.entries === "object" ? raw.entries : raw) : {};
+    const now = Date.now();
+    for (const [k, v] of Object.entries(entries)) {
+      if (k === "version" || k === "updatedAt") continue;
+      const at = typeof v === "number" ? now : Number(v?.at || now);
+      const until = typeof v === "number" ? v : Number(v?.until || 0);
+      if (!Number.isFinite(until) || until <= now || at > now + 60_000) continue;
+      const clamped = Math.min(until, at + GATE_TTL_MS, now + GATE_TTL_MS);
+      const prev = gateCircuitMap.get(k);
+      if (!prev || prev.until < clamped) gateCircuitMap.set(k, { at, until: clamped, disk: true });
+    }
+  } catch {
+    if (gateCacheMtime !== null) {
+      gateCacheMtime = null;
+      for (const [k, v] of gateCircuitMap) if (v.disk) gateCircuitMap.delete(k);
+    }
+  }
+}
+
+function saveGateCacheToDisk() {
+  try {
+    const now = Date.now();
+    const entries = {};
+    for (const [k, v] of gateCircuitMap.entries()) {
+      if (v.until <= now) { gateCircuitMap.delete(k); continue; }
+      entries[k] = { at: v.at, until: v.until };
+      v.disk = true;
+    }
+    fs.mkdirSync(path.dirname(GATE_CACHE_FILE), { recursive: true });
+    const tmp = GATE_CACHE_FILE + ".tmp-" + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, updatedAt: now, entries }), "utf8");
+    fs.renameSync(tmp, GATE_CACHE_FILE);
+    gateCacheMtime = fs.statSync(GATE_CACHE_FILE).mtimeMs;
+  } catch (e) {
+    console.debug("[freecode] save gate-cache.json failed:", e?.message);
+  }
+}
+
+function isGateCircuitOpen(cred) {
+  loadGateCacheFromDisk();
+  const now = Date.now();
+  for (const k of credGateKeys(cred)) {
+    const hit = gateCircuitMap.get(k);
+    if (!hit) continue;
+    if (now < hit.until) return true;
+    gateCircuitMap.delete(k);
+  }
+  return false;
+}
+
+function markGateCircuit(cred) {
+  const now = Date.now();
+  const keys = credGateKeys(cred);
+  if (!keys.length) keys.push("default");
+  loadGateCacheFromDisk();
+  for (const k of keys) gateCircuitMap.set(k, { at: now, until: now + GATE_TTL_MS, disk: true });
+  saveGateCacheToDisk();
+}
+
+function clearGateCircuit(cred = null) {
+  if (!cred) {
+    gateCircuitMap.clear();
+    try { if (fs.existsSync(GATE_CACHE_FILE)) fs.unlinkSync(GATE_CACHE_FILE); } catch {}
+    gateCacheMtime = null;
+    return;
+  }
+  for (const k of credGateKeys(cred)) gateCircuitMap.delete(k);
+  saveGateCacheToDisk();
+}
+
+// 识别两类 desktop_client_required：(i) HTTP 403 文本含标记；(ii) 外层 200 包络拆开后内层 status 403 且含标记
+async function isDesktopClientRequiredResponse(res) {
+  if (!res || typeof res.clone !== "function") return false;
+  try {
+    const rawText = await res.clone().text().catch(() => "");
+    if (res.status === 403 && rawText.includes("desktop_client_required")) return true;
+    const unwrapped = await unwrapProgressEnvelope(res.clone()).catch(() => null);
+    if (unwrapped && unwrapped.status === 403) {
+      const innerText = await unwrapped.text().catch(() => "");
+      if (innerText.includes("desktop_client_required")) return true;
+    }
+    if (res.status === 200 && rawText.includes("desktop_client_required")) {
+      if (/"status"\s*:\s*403/.test(rawText) || /"code"\s*:\s*"desktop_client_required"/.test(rawText)) return true;
+    }
+  } catch {}
+  return false;
+}
+
+function desktopGateResponse(message = "upstream edge gate rejected non-desktop session; credentials kept, use desktop relay", code = "desktop_relay_required") {
+  return new Response(JSON.stringify({
+    error: { message, type: "server_error", code },
+  }), {
+    status: 503,
+    headers: { "content-type": "application/json; charset=utf-8", "x-magpie-sign-in": "kept" },
+  });
+}
+
 // 读取上游响应正文并转换为 OpenAI 响应（支持普通 Anthropic JSON/SSE 与 resumable NDJSON 包络）
 async function convertInferenceResponse(res, model, wantStream) {
   const res2 = await unwrapProgressEnvelope(res);
@@ -964,7 +1187,7 @@ function conversationIdFor(headersObj, body) {
 }
 const conversationCreatedAt = new Map();
 
-async function sendInferenceOnce({ anthropicBody, model, cred, conversationHint, resumable = false, signal }) {
+async function sendInferenceOnce({ anthropicBody, model, cred, conversationHint, signal }) {
   const origins = originsFromAuth(cred);
   const meta = cred.metadata || {};
   const privateJwk = normalizePrivateJwk(meta.dpopPrivateJwk);
@@ -975,7 +1198,7 @@ async function sendInferenceOnce({ anthropicBody, model, cred, conversationHint,
   let convId = conversationCreatedAt.get(convKey)?.id;
   let createdAt = conversationCreatedAt.get(convKey)?.at;
   if (!convId) {
-    convId = `ses_${crypto.randomBytes(16).toString("hex")}`;
+    convId = `ses_freecode_chat_${crypto.randomBytes(16).toString("hex")}`;
     createdAt = Date.now();
     conversationCreatedAt.set(convKey, { id: convId, at: createdAt });
   }
@@ -987,35 +1210,26 @@ async function sendInferenceOnce({ anthropicBody, model, cred, conversationHint,
     "x-freecode-conversation-created-at": String(createdAt),
     "x-freecode-desktop-funded-catalog": "1",
   };
-  let payload = anthropicBody;
-  if (resumable) {
-    const attemptId = crypto.randomUUID();
-    extraHeaders["user-agent"] = "opencode/latest/2.5.1/cli";
-    extraHeaders["x-freecode-attention"] = "away";
-    extraHeaders["x-freecode-resumable"] = "1";
-    extraHeaders["x-freecode-inference-progress"] = "1";
-    extraHeaders["x-freecode-resume-id"] = attemptId;
-    extraHeaders["x-freecode-resume-protocol"] = "2";
-    extraHeaders["x-freecode-resume-created-at"] = String(Date.now());
-    extraHeaders["Content-Encoding"] = "gzip";
-    extraHeaders["Accept-Encoding"] = "identity";
-    extraHeaders["Content-Type"] = "application/json";
-    payload = { ...anthropicBody, freecode_attempt: { id: attemptId, protocol: 2, created_at_ms: Date.now() } };
-    payload = zlib.gzipSync(Buffer.from(JSON.stringify(payload)), { level: 1 });
-  }
 
   const res = await dpopFetch({
-    url, method: "POST", body: resumable ? payload : JSON.stringify(payload),
+    url, method: "POST", body: JSON.stringify(anthropicBody),
     privateJwk, accessToken: cred.access, authMeta: meta, seed: meta.machineSeed || newMachineSeed(),
     extraHeaders, signal, timeoutMs: 180_000,
   });
   return res;
 }
 
-// 主聊天流程（支持 401 自动续期重试一次、403 device_verification_required 重新登记设备重试一次、403 desktop_client_required 走 resumable）
+// 主聊天流程（支持 401 自动续期重试一次、403 device_verification_required 重登设备一次；desktop_client_required 45min 熔断不再重试）
+// 注：本直连流程不申请 /account-slots/turn，因此无需释放槽位租约
 async function handleChatCompletions(getAuth, body, incomingHeaders, client = null) {
   const wantStream = body.stream === true;
   const requestedModel = String(body.model || "free");
+
+  // 熔断快速检查放在 ensureFreshAuth（可能触发上游续期 POST）与任何推理 POST 之前
+  try {
+    const initialCred = await getAuth();
+    if (initialCred && isGateCircuitOpen(initialCred)) return desktopGateResponse();
+  } catch {}
 
   let cred;
   try { cred = await ensureFreshAuth(getAuth, false, client); }
@@ -1028,6 +1242,8 @@ async function handleChatCompletions(getAuth, body, incomingHeaders, client = nu
     }
     return errorResponse(400, "当前是 Cookie 会话登录；如需直接推理，请使用「FreeCode 设备码登录」绑定 OAuth 推理令牌。");
   }
+
+  if (isGateCircuitOpen(cred)) return desktopGateResponse();
 
   const origins = originsFromAuth(cred);
   // 拉取模型目录并映射模型 ID（60s 缓存）
@@ -1048,16 +1264,26 @@ async function handleChatCompletions(getAuth, body, incomingHeaders, client = nu
 
   try {
     let res = await sendInferenceOnce({ anthropicBody, model: upstreamModel, cred, conversationHint: convHint });
+    if (await isDesktopClientRequiredResponse(res)) {
+      try { await res.text(); } catch {}
+      markGateCircuit(cred);
+      return desktopGateResponse();
+    }
     // 1) 401：强制续期后重试一次
     if (res.status === 401) {
       try { await res.text(); } catch {}
       cred = await ensureFreshAuth(getAuth, true, client);
       res = await sendInferenceOnce({ anthropicBody, model: upstreamModel, cred, conversationHint: convHint });
+      if (await isDesktopClientRequiredResponse(res)) {
+        try { await res.text(); } catch {}
+        markGateCircuit(cred);
+        return desktopGateResponse();
+      }
     }
-    // 2) 403：设备未验证则重新 registerDevice 后重试；desktop_client_required 则走 resumable 线格式
+    // 2) 403：仅对设备未验证（非 desktop_client_required）重新 registerDevice 后重试一次；不再做 gzip resumable 重试
     if (res.status === 403) {
       const cloneText = await res.clone().text().catch(() => "");
-      if (/device_verification_required|device.*verif/i.test(cloneText)) {
+      if (!/desktop_client_required/i.test(cloneText) && /device_verification_required|device.*verif/i.test(cloneText)) {
         try {
           await registerDeviceAndGetSession({
             accessToken: cred.access, privateJwk: normalizePrivateJwk(cred.metadata?.dpopPrivateJwk),
@@ -1065,22 +1291,32 @@ async function handleChatCompletions(getAuth, body, incomingHeaders, client = nu
           });
           try { await res.text(); } catch {}
           res = await sendInferenceOnce({ anthropicBody, model: upstreamModel, cred, conversationHint: convHint });
+          if (await isDesktopClientRequiredResponse(res)) {
+            try { await res.text(); } catch {}
+            markGateCircuit(cred);
+            return desktopGateResponse();
+          }
         } catch {}
-      }
-      if (res.status === 403) {
-        const t2 = await res.clone().text().catch(() => "");
-        if (/desktop_client_required/i.test(t2)) {
-          try { await res.text(); } catch {}
-          res = await sendInferenceOnce({ anthropicBody, model: upstreamModel, cred, conversationHint: convHint, resumable: true });
-        }
       }
     }
     return await convertInferenceResponse(res, requestedModel, wantStream);
   } catch (e) {
+    if (e?.desktopGate === true || e?.code === "desktop_client_required" || (Number(e?.status) === 403 && /desktop_client_required/.test(String(e?.message || "")))) {
+      markGateCircuit(cred);
+      return desktopGateResponse();
+    }
     let st = Number(e?.status || 502);
     if (st === 403) st = 503; // 上游 403 风控/权限拒绝统一回 503 + kept，防宿主误判或全号拉黑
-    const out = errorResponse(st >= 400 && st < 600 ? st : 502, e?.message || String(e), e?.expired === true ? "expired" : "kept");
-    if (e?.retryAfter) out.headers.set("retry-after", String(e.retryAfter));
+    const rawMsg = String(e?.message || e || "");
+    let safeMsg = rawMsg;
+    if (st === 503) {
+      // 403/503 绝不拼上游原始报错原文（避免误中 limit/quota/busy 等宿主分类关键词）
+      console.debug("[freecode] upstream inference error (sanitized 503):", rawMsg.slice(0, 300));
+      safeMsg = "upstream edge service temporarily unavailable; account credentials kept, backoff before retry";
+    }
+    const out = errorResponse(st >= 400 && st < 600 ? st : 502, safeMsg, e?.expired === true ? "expired" : "kept");
+    if (st === 503) out.headers.set("x-magpie-sign-in", "kept");
+    if (e?.retryAfter && st !== 503) out.headers.set("retry-after", String(e.retryAfter));
     else if (st === 429) out.headers.set("retry-after", "3600");
     return out;
   }
@@ -1125,7 +1361,7 @@ async function fetchFundedModels(cred) {
   }
   if (!list.length) {
     list = [
-      { id: "free", label: "Free (DeepSeek V4.1 Flash)" },
+      { id: "free", label: "Free" },
       { id: "muse-ember", label: "Muse Ember" },
       { id: "gemini-neon", label: "Gemini Neon" },
     ];
@@ -1139,26 +1375,76 @@ async function fetchFundedModels(cred) {
 }
 
 // 转成 OpenCode provider.models 字典
+function friendlyModelName(m) {
+  const id = String(m?.id || "").trim();
+  const label = String(m?.label || "").trim().replace(/\s*\(prefixed\)\s*/gi, "").trim();
+  const freeParen = label.match(/^free\s*\((.+)\)$/i);
+  if (freeParen) {
+    const inner = freeParen[1].replace(/\s*\(prefixed\)\s*/gi, "").trim();
+    return inner.includes("（免费）") ? inner : `${inner}（免费）`;
+  }
+  if (!label || /^free$/i.test(label)) {
+    if (id === "free") return "DeepSeek V4.1 Flash（免费）";
+    const pretty = id.split(/[-_/]+/).filter(Boolean).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+    return `${pretty || "模型"}（免费）`;
+  }
+  return label;
+}
+
+function sanitizeFallbackModels(m) {
+  const src = m && typeof m === "object" ? m : {};
+  const out = {};
+  for (const [k, v] of Object.entries(src)) {
+    const rawName = String(v?.name || v?.id || k).replace(/\s*\(prefixed\)\s*/gi, "").trim();
+    const clean = friendlyModelName({ id: k.replace(/^freecode\//, ""), label: rawName });
+    const isAlias = k.startsWith("freecode/") && !k.slice("freecode/".length).includes("/");
+    out[k] = { ...(v || {}), id: k, name: isAlias && !clean.endsWith(" · 别名") ? `${clean.replace(/（免费）$/, "")} · 别名` : clean };
+  }
+  return Object.keys(out).length ? out : defaultFallback();
+}
+function defaultFallback() {
+  return {
+    free: { id: "free", name: "DeepSeek V4.1 Flash（免费）" },
+    "freecode/free": { id: "freecode/free", name: "DeepSeek V4.1 Flash（免费） · 别名" },
+  };
+}
+
 function toProviderModels(fmList) {
   const details = fmList?.modelDetails || (Array.isArray(fmList) ? fmList : []);
   const arr = details.length ? details : [{ id: "free", label: "Free" }];
   const out = {};
   for (const m of arr) {
+    const mainName = friendlyModelName(m);
     out[m.id] = {
-      id: m.id, name: m.label || m.id, family: "freecode",
+      id: m.id, name: mainName, family: "freecode",
       release_date: "2026-01-01", attachment: true, reasoning: false, temperature: true, tool_call: true,
       limit: { context: 200000, output: 32768 }, cost: { input: 0, output: 0 },
       modalities: { input: ["text", "image"], output: ["text"] }, options: {}, headers: {},
     };
-    // 同时提供带 freecode/ 前缀的别名（方便习惯带前缀的客户端）
+    // 同时提供带 freecode/ 前缀的别名（方便习惯带前缀的客户端），name 以「主名称 · 别名」区分
     if (!m.id.includes("/")) {
-      out[`freecode/${m.id}`] = { ...out[m.id], id: `freecode/${m.id}`, name: `${m.label || m.id} (prefixed)` };
+      out[`freecode/${m.id}`] = { ...out[m.id], id: `freecode/${m.id}`, name: `${mainName} · 别名` };
     }
   }
   return out;
 }
 
 // usage：查询免费今日额度、并发槽位与累计用量（不挂 checkin，FreeCode 无签到接口）
+// 纯文本行契约：只给 display + aside:true（不给 used/amount/limit/balance），宿主 plugin_usage.go 会置 w.Text=true，
+// 前端 quotaNoShare(w) 为 true 时仅渲染 t(w.display)，不画进度条也不追加重复百分比。
+function appendChannelWindow(meta, windows) {
+  const relay = resolveDesktopRelay();
+  if (relay) {
+    windows.push({ name: "接入通道", display: "桌面本机中继已连接", aside: true });
+  } else if (meta?.credentialKind === "dpop") {
+    windows.push({
+      name: "接入通道",
+      display: "CLI 会话直连受上游桌面门禁限制（已开启防刷熔断）；安装并登录官方桌面端后自动走本机中继",
+      aside: true,
+    });
+  }
+}
+
 async function handleUsage(getAuth, client = null) {
   try {
     const cred = await ensureFreshAuth(getAuth, false, client);
@@ -1173,18 +1459,25 @@ async function handleUsage(getAuth, client = null) {
       const r = await fetchWithTimeout(`${origins.auth}${PATH_USAGE}?view=today`, {
         headers: { Accept: "application/json", Origin: origins.web, Cookie: jarHeader },
       }, 15_000).catch(() => null);
-      const plan = "FreeCode（Cookie 会话）";
+      let plan = "FreeCode（Cookie 会话）";
       const user = chk.session?.user?.email || chk.session?.user?.name || "";
       if (r?.ok) {
         const j = await r.json().catch(() => ({}));
         const t = j.usage?.today || j.data?.usage?.today || j.today || {};
         const ratio = Number(t.usedRatio ?? t.used_ratio);
         if (Number.isFinite(ratio)) {
-          windows.push({ name: "今日免费额度", used: ratio * 100, display: `${(ratio * 100).toFixed(1)}% used`, resetsAt: t.resetsAt });
-          balance = `今日剩余 ${(100 * (1 - ratio)).toFixed(1)}%`;
+          const usedPct = Math.round(Math.min(100, Math.max(0, ratio * 100)));
+          const leftPct = Math.round(Math.min(100, Math.max(0, 100 - ratio * 100)));
+          const w = { name: "今日免费额度", display: `已用 ${usedPct}%`, aside: true };
+          if (t.resetsAt) w.resetsAt = t.resetsAt;
+          windows.push(w);
+          balance = `今日剩余 ${leftPct}%`;
         }
+        const rawPlan = j.plan || j.usage?.plan || j.data?.plan;
+        if (rawPlan) plan = /^free$/i.test(String(rawPlan)) ? "免费版" : String(rawPlan);
       }
       if (!windows.length) balance = "Cookie 会话有效（滑动保活已吸收最新 Set-Cookie）";
+      appendChannelWindow(meta, windows);
       return { plan, ...(user ? { user } : {}), balance, windows, signIn: "kept" };
     }
 
@@ -1195,25 +1488,27 @@ async function handleUsage(getAuth, client = null) {
       dpopFetch({ url: `${origins.api}${PATH_USAGE}`, method: "GET", privateJwk, accessToken: cred.access, authMeta, seed, extraHeaders: { Accept: "application/json" }, timeoutMs: 15_000 }),
       dpopFetch({ url: `${origins.api}${PATH_SLOTS}`, method: "GET", privateJwk, accessToken: cred.access, authMeta, seed, extraHeaders: { Accept: "application/json" }, timeoutMs: 12_000 }),
     ]);
-    let plan = "FreeCode";
+    let plan = "免费版";
     let until;
     if (usageRes.status === 401) return { error: "FreeCode access_token 被拒（401）", signIn: "expired", windows: [] };
     if (usageRes.ok) {
       const j = await usageRes.json().catch(() => ({}));
       const usage = j.usage || j.data?.usage || j;
+      const rawPlan = usage.plan || j.plan || usage.data?.plan;
+      if (rawPlan) plan = /^free$/i.test(String(rawPlan)) ? "免费版" : String(rawPlan);
       const today = usage.today || {};
       const ratio = Number(today.usedRatio);
       if (Number.isFinite(ratio)) {
-        windows.push({
-          name: "今日免费额度", used: Math.min(100, Math.max(0, ratio * 100)),
-          display: `${((1 - ratio) * 100).toFixed(1)}% left`, ...(today.resetsAt ? { resetsAt: today.resetsAt } : {}),
-        });
-        balance = `今日剩余 ${((1 - ratio) * 100).toFixed(1)}%`;
+        const leftPct = Math.round(Math.min(100, Math.max(0, (1 - ratio) * 100)));
+        const w = { name: "今日免费额度", display: `剩余 ${leftPct}%`, aside: true };
+        if (today.resetsAt) w.resetsAt = today.resetsAt;
+        windows.push(w);
+        balance = `今日剩余 ${leftPct}%`;
         if (today.resetsAt) until = today.resetsAt;
       }
       const totals = usage.totals || {};
       if (totals.tokens !== undefined || totals.messages !== undefined) {
-        balance += `${balance ? " · " : ""}累计消息 ${totals.messages ?? 0} · Tokens ${totals.tokens ?? 0}`;
+        balance += `${balance ? " · " : ""}累计消息 ${totals.messages ?? 0} 条 · Token ${totals.tokens ?? 0}`;
       }
     }
     if (slotsRes.ok) {
@@ -1221,9 +1516,10 @@ async function handleUsage(getAuth, client = null) {
       const limit = Number(j.limit ?? j.data?.limit);
       const active = Number(j.active ?? j.data?.active ?? 0);
       if (Number.isFinite(limit) && limit > 0) {
-        windows.push({ name: "并发槽位", used: (active / limit) * 100, display: `${active}/${limit} 运行中` });
+        windows.push({ name: "并发槽位", display: `并发槽位 ${active}/${limit} 运行中`, aside: true });
       }
     }
+    appendChannelWindow(meta, windows);
     return {
       plan, ...(cred.email ? { user: cred.email } : {}),
       balance: balance || "FreeCode 免费额度由上游动态资助",
@@ -1653,7 +1949,7 @@ async function refreshTokensForPasted({ rt, jwk, machineSeed, installationId }) 
 // ---------------------------------------------------------------------------
 export async function FreecodePlugin(input = {}, options = {}) {
   const client = input?.client || options?.client;
-  const defaultModels = toProviderModels([{ id: "free", label: "Free (DeepSeek V4.1 Flash)" }, { id: "muse-ember", label: "Muse Ember" }, { id: "gemini-neon", label: "Gemini Neon" }]);
+  const defaultModels = toProviderModels([{ id: "free", label: "Free" }, { id: "muse-ember", label: "Muse Ember" }, { id: "gemini-neon", label: "Gemini Neon" }]);
   return {
     async config(config) {
       config.provider ??= {};
@@ -1666,16 +1962,23 @@ export async function FreecodePlugin(input = {}, options = {}) {
       name: "FreeCode",
       api: `${API_ORIGIN_DEFAULT}/v1`,
       async models(provider, { auth } = {}) {
-        if (!auth || auth.type !== "oauth") return provider.models || defaultModels;
+        if (!auth || auth.type !== "oauth") return sanitizeFallbackModels(provider.models || defaultModels);
         try {
           const cred = await ensureFreshAuth(async () => auth, false, client);
           const fm = await fetchFundedModels(cred);
           const out = toProviderModels(fm);
-          for (const [k, v] of Object.entries(provider.models || {})) if (out[k]) out[k] = { ...out[k], ...v, id: k };
-          return Object.keys(out).length ? out : (provider.models || defaultModels);
+          for (const [k, v] of Object.entries(provider.models || {})) {
+            if (out[k]) {
+              const { name: _prevName, ...rest } = v || {};
+              out[k] = { ...out[k], ...rest, id: k, name: out[k].name };
+            } else if (k === "free" || k.startsWith("freecode/")) {
+              out[k] = { ...(v || {}), id: k, name: friendlyModelName({ id: k.replace(/^freecode\//, ""), label: v?.name }) };
+            }
+          }
+          return Object.keys(out).length ? out : sanitizeFallbackModels(provider.models || defaultModels);
         } catch (e) {
           if (e?.expired) throw Object.assign(new Error(e.message), { signIn: "expired" });
-          return provider.models || defaultModels;
+          return sanitizeFallbackModels(provider.models || defaultModels);
         }
       },
     },
@@ -1743,6 +2046,8 @@ export async function FreecodePlugin(input = {}, options = {}) {
             } catch {
               return errorResponse(400, "请求体不是有效 JSON");
             }
+            const relay = resolveDesktopRelay();
+            if (relay) return fetchViaDesktopRelay(relay, body, init?.signal);
             return handleChatCompletions(getAuth, body, headersObj, client);
           },
         };
@@ -1759,6 +2064,7 @@ export const _internal = {
   dpopFetch, postTokenForm, registerDeviceAndGetSession, renewTokensForAuth, ensureFreshAuth,
   inflightMap, rotatedPairCache, lookupRotatedPair, mergeCookieJar, cookieJarToHeader, collectSetCookies, cookieSessionCheck, dpopNonceStore, cachedDpopNonce, rememberDpopNonce,
   buildAnthropicRequest, anthropicJsonToOpenai, anthropicSseToOpenaiStream, convertInferenceResponse, unwrapProgressEnvelope,
-  fetchFundedModels, toProviderModels, handleUsage, handleChatCompletions,
+  fetchFundedModels, toProviderModels, handleUsage, handleChatCompletions, friendlyModelName,
+  resolveDesktopRelay, fetchViaDesktopRelay, gateCircuitMap, credGateKeys, isGateCircuitOpen, markGateCircuit, clearGateCircuit, isDesktopClientRequiredResponse, desktopGateResponse, CLIENT_VERSION,
   deviceCodeMethod, chromeBrowserLoginMethod, pasteTokenMethod,
 };
